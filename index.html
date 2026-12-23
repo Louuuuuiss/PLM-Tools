@@ -1,0 +1,2186 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PLM 工時</title>
+<style>
+body{font-family:-apple-system,"PingFang TC","Microsoft JhengHei",sans-serif;margin:0;background:#f2f2f7}
+.overlay{position:fixed;inset:0;background:rgba(0,0,0,.4);display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box}
+.box{background:#fff;border-radius:14px;padding:18px;width:100%;max-width:420px;max-height:88vh;overflow:auto;box-sizing:border-box}
+.title{font-weight:700;font-size:18px;margin-bottom:8px}
+.msg{white-space:pre-wrap;font-size:15px;line-height:1.5;margin-bottom:12px;word-break:break-word}
+textarea,input{width:100%;box-sizing:border-box;font-size:16px;padding:10px;margin:6px 0;border:1px solid #ccc;border-radius:8px}
+.btns{display:flex;flex-direction:column;gap:8px;margin-top:12px}
+button{font-size:16px;padding:12px;border:0;border-radius:10px;background:#007aff;color:#fff;cursor:pointer}
+button:active{opacity:.8}
+#start{margin:40px auto;display:block;padding:16px 32px;font-size:18px}
+.note{text-align:center;color:#666;font-size:13px;padding:0 20px}
+</style></head><body>
+<button id="start">PLM 工時</button>
+<p class="note">需在公司 Wi-Fi 下使用。帳號密碼只存在這台裝置的瀏覽器。</p>
+<script>
+
+const Keychain = {
+  get(k) { return localStorage.getItem(k) || ""; },
+  set(k, v) { localStorage.setItem(k, v); },
+  contains(k) { return localStorage.getItem(k) !== null; },
+};
+const Pasteboard = { copy(s) { if (navigator.clipboard) navigator.clipboard.writeText(s).catch(()=>{}); } };
+const config = { runsInWidget: false };
+const Script = { complete() {} };
+const Safari = { open(u) { window.open(u); } };
+const URLScheme = { open(u) { location.href = u; } };
+class Request {
+  constructor(url) { this.url = url; this.method = "GET"; this.headers = {}; this.body = null; this.response = {}; }
+  async loadString() {
+    const res = await fetch(this.url, { method: this.method, headers: this.headers, body: this.body });
+    this.response.statusCode = res.status;
+    return await res.text();
+  }
+}
+function showModal(build) {
+  return new Promise((resolve) => {
+    const overlay = document.createElement("div");
+    overlay.className = "overlay";
+    const box = document.createElement("div");
+    box.className = "box";
+    overlay.appendChild(box);
+    document.body.appendChild(overlay);
+    const done = (v) => { overlay.remove(); resolve(v); };
+    build(box, done);
+  });
+}
+class Alert {
+  constructor() { this.title = ""; this.message = ""; this.actions = []; this.fields = []; }
+  addAction(t) { this.actions.push(t); }
+  addCancelAction(t) { this.actions.push(t); }
+  addTextField(ph, val) { this.fields.push({ ph: ph || "", val: val || "", secure: false }); }
+  addSecureTextField(ph, val) { this.fields.push({ ph: ph || "", val: val || "", secure: true }); }
+  textFieldValue(i) { return this.fields[i] ? this.fields[i].value || "" : ""; }
+  async present() { return this._show(); }
+  async presentAlert() { return this._show(); }
+  async presentSheet() { return this._show(); }
+  _show() {
+    const self = this;
+    return showModal((box, done) => {
+      if (self.title) { const h = document.createElement("div"); h.className = "title"; h.textContent = self.title; box.appendChild(h); }
+      if (self.message) { const m = document.createElement("div"); m.className = "msg"; m.textContent = self.message; box.appendChild(m); }
+      self.fields.forEach((f) => {
+        const input = document.createElement(f.secure ? "input" : "textarea");
+        if (f.secure) input.type = "password";
+        input.placeholder = f.ph; input.value = f.val; input.rows = 1;
+        input.oninput = () => { f.value = input.value; };
+        f.value = f.val;
+        box.appendChild(input);
+      });
+      const btns = document.createElement("div"); btns.className = "btns";
+      self.actions.forEach((label, i) => {
+        const b = document.createElement("button");
+        b.textContent = label;
+        b.onclick = () => done(i);
+        btns.appendChild(b);
+      });
+      box.appendChild(btns);
+    });
+  }
+}
+class DatePicker {
+  constructor() { this.initialDate = new Date(); }
+  async pickDate() {
+    const init = this.initialDate || new Date();
+    const iso = init.getFullYear() + "-" + String(init.getMonth()+1).padStart(2,"0") + "-" + String(init.getDate()).padStart(2,"0");
+    const val = await showModal((box, done) => {
+      const h = document.createElement("div"); h.className = "title"; h.textContent = "選擇日期"; box.appendChild(h);
+      const input = document.createElement("input"); input.type = "date"; input.value = iso; box.appendChild(input);
+      const btns = document.createElement("div"); btns.className = "btns";
+      const cancel = document.createElement("button"); cancel.textContent = "取消"; cancel.onclick = () => done(null);
+      const ok = document.createElement("button"); ok.textContent = "確定"; ok.onclick = () => done(input.value || null);
+      btns.appendChild(cancel); btns.appendChild(ok); box.appendChild(btns);
+    });
+    if (!val) throw new Error("cancelled");
+    return new Date(val + "T00:00:00");
+  }
+}
+// PLM 新增工時（Scriptable）正式腳本
+// 流程（LIN 2026-12-23 定）：
+//   1. 先選擇日期
+//   2. 每筆明細：工作項目下拉選單 -> 輸入專案代號 -> 專案任務下拉選單
+//      -> 輸入工時 -> 輸入工作說明（預算控管序號依專案任務自動帶入）
+//   3. 每筆完成詢問有沒有加班：有 -> 新增下一筆重複；沒有 -> 儲存
+//   4. 只儲存，不送審
+// 密碼第一次輸入後存入 iOS Keychain，不寫在代碼裡。
+
+const BASE_URL = "https://ever-clear.com.tw:50002/PLM";
+const DATABASE = "EVERCLEAR";
+const KEY_USER = "plm_username";
+const KEY_PASS = "plm_password";
+
+// ---------- MD5（Aras AUTHPASSWORD 需要 MD5 雜湊） ----------
+// [MD5-BEGIN]
+function md5(input) {
+  const bytes = [];
+  const utf8 = unescape(encodeURIComponent(input));
+  for (let i = 0; i < utf8.length; i++) bytes.push(utf8.charCodeAt(i));
+
+  const bitLen = bytes.length * 8;
+  bytes.push(0x80);
+  while (bytes.length % 64 !== 56) bytes.push(0);
+  // 64-bit little-endian bit length（密碼很短，高位為 0）
+  for (let i = 0; i < 8; i++) {
+    bytes.push(i < 4 ? (bitLen >>> (8 * i)) & 0xff : 0);
+  }
+
+  const S = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+  ];
+  const K = [];
+  for (let i = 0; i < 64; i++) {
+    K.push(Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0);
+  }
+  const rotl = (x, c) => ((x << c) | (x >>> (32 - c))) >>> 0;
+  const add = (...xs) => xs.reduce((a, b) => (a + b) >>> 0, 0);
+
+  let A = 0x67452301, B = 0xefcdab89, C = 0x98badcfe, D = 0x10325476;
+
+  for (let chunk = 0; chunk < bytes.length; chunk += 64) {
+    const M = [];
+    for (let i = 0; i < 16; i++) {
+      const j = chunk + i * 4;
+      M.push(
+        (bytes[j] | (bytes[j + 1] << 8) | (bytes[j + 2] << 16) |
+          (bytes[j + 3] << 24)) >>> 0
+      );
+    }
+    let a = A, b = B, c = C, d = D;
+    for (let i = 0; i < 64; i++) {
+      let F, g;
+      if (i < 16) {
+        F = (b & c) | (~b & d);
+        g = i;
+      } else if (i < 32) {
+        F = (d & b) | (~d & c);
+        g = (5 * i + 1) % 16;
+      } else if (i < 48) {
+        F = b ^ c ^ d;
+        g = (3 * i + 5) % 16;
+      } else {
+        F = c ^ (b | ~d);
+        g = (7 * i) % 16;
+      }
+      F = add(F, a, K[i], M[g]);
+      a = d;
+      d = c;
+      c = b;
+      b = add(b, rotl(F, S[i]));
+    }
+    A = add(A, a);
+    B = add(B, b);
+    C = add(C, c);
+    D = add(D, d);
+  }
+
+  return [A, B, C, D]
+    .map((n) =>
+      [0, 8, 16, 24]
+        .map((s) => ((n >>> s) & 0xff).toString(16).padStart(2, "0"))
+        .join("")
+    )
+    .join("");
+}
+// [MD5-END]
+
+// ---------- 工具 ----------
+function xmlEscape(s) {
+  return String(s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+async function showAlert(title, message) {
+  console.log(title + "\n" + message);
+  Pasteboard.copy(title + "\n" + message);
+  const alert = new Alert();
+  const statusIcon = /失敗|錯誤|無法|不能/.test(message) ? "⚠️ " : "✅ ";
+  alert.title = statusIcon + title;
+  alert.message = message + "\n────────────\n（結果已複製到剪貼簿）";
+  alert.addAction("好");
+  await alert.present();
+}
+
+async function getCredentials() {
+  if (Keychain.contains(KEY_USER) && Keychain.contains(KEY_PASS)) {
+    return {
+      username: Keychain.get(KEY_USER),
+      password: Keychain.get(KEY_PASS),
+    };
+  }
+  const alert = new Alert();
+  alert.title = "PLM 登入";
+  alert.message = "輸入 PLM 帳號密碼。密碼只存入這支手機的 Keychain，不會寫在代碼裡。";
+  alert.addTextField("帳號", "");
+  alert.addSecureTextField("密碼", "");
+  alert.addAction("取消");
+  alert.addAction("登入並儲存");
+  const idx = await alert.present();
+  if (idx !== 1) return null;
+  const username = alert.textFieldValue(0).trim();
+  const password = alert.textFieldValue(1);
+  if (!username || !password) return null;
+  Keychain.set(KEY_USER, username);
+  Keychain.set(KEY_PASS, password);
+  return { username, password };
+}
+
+async function applyItem(username, password, aml) {
+  const soap =
+    "<SOAP-ENV:Envelope " +
+    "xmlns:SOAP-ENV='http://schemas.xmlsoap.org/soap/envelope/' " +
+    "SOAP-ENV:encodingStyle='http://schemas.xmlsoap.org/soap/encoding/'>" +
+    "<SOAP-ENV:Body>" +
+    "<ApplyItem xmlns:m='http://www.aras-corp.com/'>" +
+    aml +
+    "</ApplyItem>" +
+    "</SOAP-ENV:Body></SOAP-ENV:Envelope>";
+
+  const req = new Request(BASE_URL + "/Server/InnovatorServer.aspx");
+  req.method = "POST";
+  req.timeoutInterval = 20;
+  req.headers = {
+    "Content-Type": "text/xml; charset=utf-8",
+    SOAPaction: "ApplyItem",
+    AUTHUSER: username,
+    AUTHPASSWORD: md5(password),
+    DATABASE: DATABASE,
+  };
+  req.body = soap;
+  const body = await req.loadString();
+  const status = req.response ? req.response.statusCode : 0;
+  return { status, body };
+}
+
+function faultOf(xml) {
+  const m = xml.match(/<faultstring[^>]*>([\s\S]*?)<\/faultstring>/i);
+  if (!m) return null;
+  return m[1].replace(/<!\[CDATA\[|\]\]>/g, "").trim();
+}
+
+function tagValue(xml, tag) {
+  const m = xml.match(new RegExp("<" + tag + "[^>]*>([\\s\\S]*?)</" + tag + ">", "i"));
+  if (!m) return null;
+  return m[1].replace(/<!\[CDATA\[|\]\]>/g, "").trim();
+}
+
+// ---------- 主流程 ----------
+function sliceItems(xml, typeName) {
+  const startRe = new RegExp(
+    "<Item\\b[^>]*type=[\"']" + typeName + "[\"'][^>]*>",
+    "gi"
+  );
+  const starts = [];
+  let m;
+  while ((m = startRe.exec(xml)) !== null) starts.push({ index: m.index, tag: m[0] });
+  return starts.map((s, i) => ({
+    tag: s.tag,
+    block: xml.slice(s.index, i + 1 < starts.length ? starts[i + 1].index : xml.length),
+  }));
+}
+
+function entryId(entry) {
+  const m = entry.tag.match(/\bid=["']([^"']+)["']/i);
+  return m ? m[1] : tagValue(entry.block, "id");
+}
+
+async function query(cred, aml) {
+  const { status, body } = await applyItem(cred.username, cred.password, aml);
+  const fault = faultOf(body);
+  if (fault) throw new Error(`查詢失敗（${status}）：${fault}`);
+  return body;
+}
+
+async function applyMethod(cred, methodName, bodyXml) {
+  const soap =
+    "<SOAP-ENV:Envelope " +
+    "xmlns:SOAP-ENV='http://schemas.xmlsoap.org/soap/envelope/' " +
+    "SOAP-ENV:encodingStyle='http://schemas.xmlsoap.org/soap/encoding/'>" +
+    "<SOAP-ENV:Body>" +
+    "<ApplyMethod xmlns:m='http://www.aras-corp.com/'>" +
+    "<AML><Item type='Tx_PerlWorkRecord' action='" + methodName + "'>" + bodyXml + "</Item></AML>" +
+    "</ApplyMethod>" +
+    "</SOAP-ENV:Body></SOAP-ENV:Envelope>";
+  const req = new Request(BASE_URL + "/Server/InnovatorServer.aspx");
+  req.method = "POST";
+  req.timeoutInterval = 30;
+  req.headers = {
+    "Content-Type": "text/xml; charset=utf-8",
+    SOAPaction: "ApplyMethod",
+    AUTHUSER: cred.username,
+    AUTHPASSWORD: md5(cred.password),
+    DATABASE: DATABASE,
+  };
+  req.body = soap;
+  const body = await req.loadString();
+  const status = req.response ? req.response.statusCode : 0;
+  return { status, body, fault: faultOf(body) };
+}
+
+// 下拉選單：options 為字串陣列，回傳選到的 index，取消回傳 -1
+
+// 明細文字排版：標籤分行、專案只顯示代號＋簡稱、列與列分隔
+function formatDetails(rows) {
+  return rows.map((r, i) => {
+    const projShort = (r.project.keyedName || "").split("_")[0];
+    return (
+      `【${i + 1}】${r.workItem.name}（${r.workItem.category}）\n` +
+      `專案　${projShort}\n` +
+      `任務　${r.task.name}\n` +
+      `工時　${r.hours} 小時` +
+      (r.desc ? `\n說明　${r.desc}` : "")
+    );
+  }).join("\n────────────\n");
+}
+
+function titleIcon(title) {
+  if (title.includes("新增")) return "➕ ";
+  if (title.includes("修改")) return "✏️ ";
+  if (title.includes("送審")) return "📤 ";
+  if (title.includes("退回")) return "↩️ ";
+  if (title.includes("查詢")) return "🔍 ";
+  if (title.includes("審核")) return "✔️ ";
+  if (title.includes("員工管理")) return "👥 ";
+  if (title.includes("取消")) return "⚠️ ";
+  if (title.includes("工時")) return "🕐 ";
+  return "";
+}
+
+function optionIcon(opt) {
+  if (/^\d+\./.test(opt)) return opt;
+  if (opt.includes("上一步")) return opt;
+  if (opt.includes("新增工時")) return "➕ " + opt;
+  if (opt.includes("修改工時")) return "✏️ " + opt;
+  if (opt.includes("送審工時")) return "📤 " + opt;
+  if (opt.includes("退回工時")) return "↩️ " + opt;
+  if (opt.includes("查詢工時")) return "🔍 " + opt;
+  if (opt.includes("工時審核")) return "✔️ " + opt;
+  if (opt.includes("員工管理")) return "👥 " + opt;
+  if (opt.includes("行政週報")) return "📰 " + opt;
+  if (opt.includes("工程日報")) return "🏗️ " + opt;
+  if (opt.includes("行程單")) return "🗓️ " + opt;
+  if (opt.includes("報工日期")) return "📅 " + opt;
+  if (opt.includes("新增一筆") || opt.includes("新增下一筆")) return "➕ " + opt;
+  if (opt.includes("儲存")) return "💾 " + opt;
+  if (opt.includes("刪除")) return "🗑️ " + opt;
+  if (opt.includes("確定")) return "✅ " + opt;
+  if (opt.includes("完成")) return "✅ " + opt;
+  if (opt.includes("繼續")) return "▶️ " + opt;
+  if (opt.includes("放棄") || opt.includes("全部取消")) return "🚫 " + opt;
+  if (opt.includes("重新輸入")) return "🔄 " + opt;
+  if (opt.includes("有加班")) return "🌙 " + opt;
+  if (opt.includes("沒有")) return "🏁 " + opt;
+  return opt;
+}
+
+async function pickFromList(title, message, options, noCancel) {
+  const alert = new Alert();
+  alert.title = titleIcon(title) + title;
+  alert.message = message;
+  for (const opt of options) alert.addAction(optionIcon(opt));
+  if (!noCancel) alert.addAction("取消");
+  const idx = await alert.present();
+  if (!noCancel && idx === options.length && title !== "PLM 工時") {
+    const c = new Alert();
+    c.title = "⚠️ 取消確認";
+    c.message = "要上一步，還是結束？";
+    c.addAction("⬅ 上一步");
+    c.addAction("結束");
+    const ci = await c.present();
+    if (ci === 0) return -1;
+    throw new Error("__END__");
+  }
+  return idx === options.length ? -1 : idx;
+}
+
+async function askText(title, message, placeholder, initial, extraAction) {
+  const alert = new Alert();
+  alert.title = titleIcon(title) + title;
+  alert.message = message;
+  alert.addTextField(placeholder, initial || "");
+  alert.addAction("取消");
+  if (extraAction) alert.addAction(extraAction);
+  alert.addAction("確定");
+  const idx = await alert.present();
+  if (idx === -1 || idx === 0) {
+    const c = new Alert();
+    c.title = "⚠️ 取消確認";
+    c.message = "要上一步，還是結束？";
+    c.addAction("⬅ 上一步");
+    c.addAction("結束");
+    const ci = await c.present();
+    if (ci === 0) return null;
+    throw new Error("__END__");
+  }
+  if (extraAction && idx === 1) return "__SKIP__";
+  return alert.textFieldValue(0).trim();
+}
+
+
+async function askBigText(title, initial) {
+  const lines = (initial || "").split("\n");
+  const alert = new Alert();
+  alert.title = titleIcon(title) + title;
+  alert.message = "請輸入工作說明\n（可留空）";
+  for (let i = 0; i < 5; i++) {
+    alert.addTextField(i === 0 ? "工作說明" : "", lines[i] || "");
+  }
+  alert.addAction("取消");
+  alert.addAction("確定");
+  const idx = await alert.present();
+  if (idx !== 1) return null;
+  const parts = [];
+  for (let i = 0; i < 5; i++) {
+    const v = alert.textFieldValue(i).trim();
+    if (v) parts.push(v);
+  }
+  return parts.join("\n");
+}
+
+function fmtDate(d) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+async function pickDate() {
+  // 原本的日期選擇器；按 Cancel 直接取消
+  try {
+    const picker = new DatePicker();
+    picker.initialDate = new Date();
+    const picked = await picker.pickDate();
+    return fmtDate(picked);
+  } catch (e) {
+    return null;
+  }
+}
+
+async function getIdentityId(cred, employeeNo) {
+  const aml =
+    "<AML><Item type='Identity' action='get' select='id,name,keyed_name'>" +
+    "<name condition='like'>%" + xmlEscape(employeeNo) + "%</name>" +
+    "</Item></AML>";
+  const body = await query(cred, aml);
+  const entries = sliceItems(body, "Identity");
+  if (!entries.length) throw new Error(`查不到 Identity ${employeeNo}`);
+  return {
+    id: entryId(entries[0]),
+    keyedName: tagValue(entries[0].block, "keyed_name"),
+  };
+}
+
+async function getWorkItems(cred) {
+  const aml =
+    "<AML><Item type='tx_workitem' action='get' maxRecords='500' " +
+    "select='id,keyed_name,tx_type' /></AML>";
+  const body = await query(cred, aml);
+  return sliceItems(body, "tx_workitem")
+    .map((e) => ({
+      id: entryId(e),
+      name: tagValue(e.block, "keyed_name"),
+      category: tagValue(e.block, "tx_type") || "(無類別)",
+    }))
+    .filter((x) => x.id && x.name && !x.name.includes("(停用)"));
+}
+
+async function getProjectByCode(cred, code) {
+  const aml =
+    "<AML><Item type='Project' action='get' " +
+    "select='id,tx_number,name,keyed_name,state,tx_budget'>" +
+    "<tx_number>" + xmlEscape(code) + "</tx_number>" +
+    "</Item></AML>";
+  const { status, body } = await applyItem(cred.username, cred.password, aml);
+  const fault = faultOf(body);
+  if (fault) {
+    // 查不到專案代號不是錯誤，回傳 null 讓使用者重新輸入
+    if (/No items/i.test(fault)) return null; // 由 resolveProject 模糊搜尋
+    throw new Error(`查詢失敗（${status}）：${fault}`);
+  }
+  const entries = sliceItems(body, "Project");
+  if (entries.length) return projectOf(entries[0]);
+  return null;
+}
+
+function projectOf(entry) {
+  return {
+    id: entryId(entry),
+    number: tagValue(entry.block, "tx_number"),
+    name: tagValue(entry.block, "name"),
+    keyedName: tagValue(entry.block, "keyed_name"),
+    state: tagValue(entry.block, "state"),
+    budgetControl: tagValue(entry.block, "tx_budget"),
+  };
+}
+
+// 精確代號查不到時，用關鍵字模糊搜尋讓使用者挑
+async function searchProjects(cred, keyword) {
+  const aml =
+    "<AML><Item type='Project' action='get' maxRecords='30' " +
+    "select='id,tx_number,name,keyed_name,state,tx_budget'>" +
+    "<tx_number condition='like'>%" + xmlEscape(keyword) + "%</tx_number>" +
+    "</Item></AML>";
+  const { body } = await applyItem(cred.username, cred.password, aml);
+  if (faultOf(body)) return [];
+  return sliceItems(body, "Project").map(projectOf);
+}
+
+async function resolveProject(cred, code) {
+  const exact = await getProjectByCode(cred, code);
+  if (exact) return exact;
+  const found = await searchProjects(cred, code);
+  if (!found.length) return null;
+  if (found.length === 1) return found[0];
+  const idx = await pickFromList("PLM 工時",
+    `查不到完整代號「${code}」，找到 ${found.length} 個相近專案，請選擇`,
+    found.map((p) => `${p.number} ${p.name}`));
+  return idx >= 0 ? found[idx] : null;
+}
+
+async function getProjectTasks(cred, projectId, includeComplete) {
+  const aml =
+    "<AML><Item type='Activity2' action='get' maxRecords='500' " +
+    "select='id,name,keyed_name,state,tx_budget_number'>" +
+    "<tx_proj_id>" + xmlEscape(projectId) + "</tx_proj_id>" +
+    "</Item></AML>";
+  const { status, body } = await applyItem(cred.username, cred.password, aml);
+  const fault = faultOf(body);
+  if (fault) {
+    if (/No items/i.test(fault)) return [];
+    throw new Error(`查詢失敗（${status}）：${fault}`);
+  }
+  const tasks = sliceItems(body, "Activity2")
+    .map((e) => ({
+      id: entryId(e),
+      name: tagValue(e.block, "name") || tagValue(e.block, "keyed_name"),
+      state: tagValue(e.block, "state"),
+      budget: tagValue(e.block, "tx_budget_number"),
+    }))
+    .filter((x) => x.id && x.name && (includeComplete || x.state !== "Complete"));
+  // Complete 的任務不顯示；Active 排前面，其餘維持原順序
+  return tasks.sort((a, b) =>
+    (a.state === "Active" ? 0 : 1) - (b.state === "Active" ? 0 : 1)
+  );
+}
+
+async function existingHeaderOnDate(cred, dateStr) {
+  const aml =
+    "<AML><Item type='Tx_PerlWorkRecord' action='get' maxRecords='50' " +
+    "select='id,tx_date,state,tx_today_hours'>" +
+    "<tx_user_no>" + xmlEscape(cred.username) + "</tx_user_no>" +
+    "<tx_date condition='like'>" + dateStr + "%</tx_date>" +
+    "</Item></AML>";
+  try {
+    const body = await query(cred, aml);
+    return sliceItems(body, "Tx_PerlWorkRecord").map((e) => ({
+      id: entryId(e),
+      date: tagValue(e.block, "tx_date"),
+      state: tagValue(e.block, "state"),
+      hours: tagValue(e.block, "tx_today_hours"),
+    }));
+  } catch (e) {
+    return [];
+  }
+}
+
+
+// 審核人員自動帶入：抓自己最近一張工時表的審核人員
+async function getApprover(cred, self) {
+  const aml =
+    "<AML><Item type='Tx_PerlWorkRecord' action='get' maxRecords='1' orderBy='tx_date desc' " +
+    "select='id,tx_approver'>" +
+    "<owned_by_id>" + self.id + "</owned_by_id></Item></AML>";
+  try {
+    const body = await query(cred, aml);
+    const entries = sliceItems(body, "Tx_PerlWorkRecord");
+    if (entries.length) {
+      const id = attrValue(entries[0].block, "tx_approver", "id") ||
+        tagValue(entries[0].block, "tx_approver");
+      const keyedName = attrValue(entries[0].block, "tx_approver", "keyed_name");
+      if (id && keyedName) return { id, keyedName };
+    }
+  } catch (e) {}
+  // 查不到（例如從未填過工時）：讓使用者輸入審核人員編號或名字
+  while (true) {
+    const input = await askText("PLM 新增工時",
+      "查不到你的審核人員，請輸入審核人員編號或名字（例如 123456 或 王小明）",
+      "審核人員編號／名字", "");
+    if (input === null) return null;
+    const keyword = input.replace(/\*/g, "").trim();
+    if (!keyword) continue;
+    const found = await findEmployee(cred, keyword);
+    if (found) return found;
+    await showAlert("PLM 新增工時", `查不到「${keyword}」，請重新輸入。`);
+  }
+}
+
+async function addTimesheet(cred) {
+
+  // 1. 選擇日期
+  const picked = await pickDate();
+  if (!picked) {
+    await showAlert("PLM 新增工時", "已取消，沒有建立任何工時表。");
+    return;
+  }
+  let dateStr = picked;
+
+  let self, approver, workItems;
+  try {
+    self = await getIdentityId(cred, cred.username);
+    approver = await getApprover(cred, self);
+    if (!approver) return;
+    workItems = await getWorkItems(cred);
+  } catch (e) {
+    await showAlert("PLM 新增工時", `準備失敗\n${e.message}`);
+    return;
+  }
+
+  // 同日已有工時表先提醒
+  const existing = await existingHeaderOnDate(cred, dateStr);
+  if (existing.length) {
+    const idx = await pickFromList(
+      "PLM 新增工時",
+      `${dateStr} 你已經有 ${existing.length} 筆工時表（` +
+        existing.map((x) => `${x.state || "空白"}／${x.hours || 0} 小時`).join("、") +
+        "）。還要再新增一筆嗎？",
+      ["再新增一筆"]
+    );
+    if (idx === -1) {
+      await showAlert("PLM 新增工時", "已取消，沒有建立任何工時表。");
+      return;
+    }
+  }
+
+  const categories = [...new Set(workItems.map((x) => x.category))];
+  const rows = [];
+
+  const BACK = "⬅ 上一步";
+
+  // 取消前確認：已填明細時先問是否儲存
+  async function confirmCancel() {
+    if (!rows.length) {
+      const idx = await pickFromList(
+        "取消確認",
+        "這一筆明細還沒填完，要上一步、繼續填寫，還是全部取消？",
+        [BACK, "繼續填寫", "不儲存，全部取消"],
+        true
+      );
+      if (idx === 0) return "back";
+      return idx === 2 ? "discard" : "continue";
+    }
+    const idx = await pickFromList(
+      "取消確認",
+      `你已經填了 ${rows.length} 筆明細，要儲存已填的明細，還是全部取消？`,
+      [`儲存已填的 ${rows.length} 筆`, BACK, "繼續填寫", "不儲存，全部取消"],
+      true
+    );
+    if (idx === 0) return "save";
+    if (idx === 1) return "back";
+    return idx === 3 ? "discard" : "continue";
+  }
+
+  const cancelMessage = "已取消，沒有建立任何工時表。";
+
+  // 選單（含上一步、取消確認）：回傳 index；-1 全部取消；-2 儲存已填；-3 上一步
+  async function pickStep(title, message, options) {
+    while (true) {
+      const idx = await pickFromList(title, message, [...options, BACK]);
+      if (idx === options.length) return -3;
+      if (idx !== -1) return idx;
+      const decision = await confirmCancel();
+      if (decision === "save") return -2;
+      if (decision === "back") return -3;
+      if (decision === "discard") return -1;
+    }
+  }
+
+  // 文字輸入（含上一步、取消確認）：回傳字串；null 全部取消；-2 儲存已填；-3 上一步
+  async function askStep(title, message, placeholder, initial, extraAction) {
+    while (true) {
+      const alert = new Alert();
+      alert.title = title;
+      alert.message = message;
+      alert.addTextField(placeholder, initial || "");
+      // 原本排版兩列：取消 / 確定（上一步在取消確認裡）
+      alert.addAction("取消");
+      if (extraAction) alert.addAction(extraAction);
+      alert.addAction("確定");
+      const idx = await alert.present();
+      if (idx === (extraAction ? 2 : 1)) return alert.textFieldValue(0).trim();
+      if (extraAction && idx === 1) return -4;
+      const decision = await confirmCancel();
+      if (decision === "save") return -2;
+      if (decision === "back") return -3;
+      if (decision === "discard") return null;
+    }
+  }
+
+  // 明細填寫狀態機：每一步都有上一步
+  // step: 0 類別 1 工作項目 2 專案代號 3 專案任務 4 工時 5 工作說明 6 加班詢問
+  let draft = {};
+  let step = 0;
+  let summary = "";
+  let totalHours = 0;
+
+  outer: while (true) {
+    // ---- 明細迴圈 ----
+    detail: while (true) {
+      const rowNo = rows.length + 1;
+
+      if (step === 0) {
+        const idx = await pickStep("工作類型", "請選擇工作類型", categories);
+        if (idx === -2) break detail;
+        if (idx === -1) {
+          return;
+        }
+        if (idx === -3) {
+          if (rows.length) {
+            draft = rows.pop();
+            step = 6;
+          } else {
+            // 回到選日期
+            const repicked = await pickDate();
+            if (!repicked) {
+              return;
+            }
+            dateStr = repicked;
+            const existing2 = await existingHeaderOnDate(cred, dateStr);
+            if (existing2.length) {
+              const idx2 = await pickFromList(
+                "PLM 新增工時",
+                `${dateStr} 你已經有 ${existing2.length} 筆工時表（` +
+                  existing2.map((x) => `${x.state || "空白"}／${x.hours || 0} 小時`).join("、") +
+                  "）。還要再新增一筆嗎？",
+                ["再新增一筆"]
+              );
+              if (idx2 === -1) {
+                return;
+              }
+            }
+          }
+          continue;
+        }
+        draft.category = categories[idx];
+        step = 1;
+        continue;
+      }
+
+      if (step === 1) {
+        const inCategory = workItems.filter((x) => x.category === draft.category);
+        const idx = await pickStep(
+          "工作項目",
+          `工作類型：${draft.category}\n請選擇工作項目`,
+          inCategory.map((x) => x.name)
+        );
+        if (idx === -2) break detail;
+        if (idx === -1) {
+          return;
+        }
+        if (idx === -3) { step = 0; continue; }
+        draft.workItem = inCategory[idx];
+        step = 2;
+        continue;
+      }
+
+      if (step === 2) {
+        const code = await askStep(
+          "專案編號",
+          "專案代號\n例如：P200298\n留空按確定可跳過",
+          "專案代號",
+          draft.project
+            ? draft.project.number
+            : rows.length
+              ? rows[rows.length - 1].project.number
+              : ""
+        );
+        if (code === -2) break detail;
+        if (code === null) {
+          return;
+        }
+        if (code === -3) { step = 1; continue; }
+        if (!code.trim()) {
+          draft.project = { id: "", number: "", keyedName: "（無專案）", budgetControl: "" };
+          draft.task = { id: "", name: "（無專案任務）", budget: "" };
+          step = 4;
+          continue;
+        }
+        let project;
+        try {
+          project = await resolveProject(cred, code.toUpperCase());
+        } catch (e) {
+          await showAlert("PLM 新增工時", `查專案失敗\n${e.message}`);
+          return;
+        }
+        if (!project) {
+          const retry = await pickStep(
+            "PLM 新增工時",
+            `查不到專案代號「${code}」，要重新輸入嗎？`,
+            ["重新輸入"]
+          );
+          if (retry === -2) break detail;
+          if (retry === -1) {
+            return;
+          }
+          if (retry === -3) { step = 1; continue; }
+          continue;
+        }
+        let tasks;
+        try {
+          tasks = await getProjectTasks(cred, project.id);
+        } catch (e) {
+          await showAlert("PLM 新增工時", `查專案任務失敗\n${e.message}`);
+          return;
+        }
+        if (!tasks.length) {
+          const allTasks = await getProjectTasks(cred, project.id, true).catch(() => []);
+          if (allTasks.length) {
+            const show = await pickStep(
+              "PLM 新增工時",
+              `專案 ${project.keyedName} 沒有未完成的任務（共 ${allTasks.length} 個已完成）。要顯示已完成任務嗎？`,
+              ["顯示已完成任務", "重新輸入專案代號"]
+            );
+            if (show === -2) break detail;
+            if (show === -1) { return; }
+            if (show === -3) { step = 1; continue; }
+            if (show === 0) tasks = allTasks;
+          }
+        }
+        if (!tasks.length) {
+          const retry = await pickStep(
+            "PLM 新增工時",
+            `專案 ${project.keyedName} 沒有專案任務。要不選任務直接繼續嗎？`,
+            ["不選任務，繼續", "重新輸入專案代號"]
+          );
+          if (retry === -2) break detail;
+          if (retry === -1) {
+            return;
+          }
+          if (retry === -3) { step = 1; continue; }
+          if (retry === 1) continue;
+          draft.project = project;
+          draft.task = { id: "", name: "（無專案任務）", budget: "" };
+          step = 4;
+          continue;
+        }
+        draft.project = project;
+        draft.tasks = tasks;
+        step = 3;
+        continue;
+      }
+
+      if (step === 3) {
+        if (!draft.tasks || !draft.tasks.length) { step = 2; continue; }
+        const idx = await pickStep(
+          "專案任務",
+          `專案：${draft.project.keyedName}\n請選擇專案任務`,
+          draft.tasks.map(
+            (x) => `${x.name}（${x.state || ""}${x.budget ? "／" + x.budget : ""}）`
+          )
+        );
+        if (idx === -2) break detail;
+        if (idx === -1) {
+          return;
+        }
+        if (idx === -3) { step = 2; continue; }
+        draft.task = draft.tasks[idx];
+        step = 4;
+        continue;
+      }
+
+      if (step === 4) {
+        const text = await askStep(
+          "工時",
+          "工時（小時）\n例如：8 或 2.5",
+          "工時",
+          draft.hours ? String(draft.hours) : "8"
+        );
+        if (text === -2) break detail;
+        if (text === null) {
+          return;
+        }
+        if (text === -3) { step = 3; continue; }
+        const value = Number(text);
+        if (!(isFinite(value) && value > 0 && value <= 24)) {
+          const retry = await pickStep(
+            "PLM 新增工時",
+            `工時「${text}」不正確，請輸入大於 0、最多 24 的數字。`,
+            ["重新輸入"]
+          );
+          if (retry === -2) break detail;
+          if (retry === -1) {
+            return;
+          }
+          if (retry === -3) { step = 3; continue; }
+          continue;
+        }
+        draft.hours = value;
+        step = 5;
+        continue;
+      }
+
+      if (step === 5) {
+        const desc = await askBigText("工作說明", draft.desc || "");
+        if (desc === null) {
+          const decision = await confirmCancel();
+          if (decision === "save") break detail;
+          if (decision === "back") { step = 4; continue; }
+          if (decision === "discard") {
+            return;
+          }
+          continue;
+        }
+        draft.desc = desc;
+        step = 6;
+        continue;
+      }
+
+      if (step === 6) {
+        const idx = await pickStep(
+          "PLM 新增工時",
+          `第 ${rowNo} 筆完成：${draft.workItem.category}／${draft.workItem.name}｜` +
+            `${draft.project.number}｜${draft.task.name}｜${draft.hours} 小時` +
+            (draft.desc ? `｜${draft.desc}` : "") +
+            "\n\n有沒有加班？",
+          ["有加班，新增下一筆", "沒有，儲存"]
+        );
+        if (idx === -2) break detail;
+        if (idx === -1) {
+          return;
+        }
+        if (idx === -3) { step = 5; continue; }
+        rows.push(draft);
+        draft = {};
+        step = 0;
+        if (idx === 1) break;
+        continue;
+      }
+    }
+
+    // ---- 儲存前確認（可上一步回最後一筆）----
+    totalHours = rows.reduce((sum, r) => sum + r.hours, 0);
+    summary =
+      `📅 ${dateStr}\n員工　${self.keyedName}\n審核　${approver.keyedName}\n────────────\n` +
+      formatDetails(rows) +
+      `\n────────────\n總工時：${totalHours} 小時`;
+    const confirmIdx = await pickStep("PLM 新增工時", summary, ["儲存"]);
+    if (confirmIdx === 0 || confirmIdx === -2) break;
+    if (confirmIdx === -1) {
+      return;
+    }
+    if (confirmIdx === -3) {
+      draft = rows.pop();
+      step = 6;
+      continue;
+    }
+  }
+
+  // 4. 建立工時表 + 明細
+  const detailXml = rows
+    .map(
+      (r, i) =>
+        "<Item type='Tx_PerlWorkRecord_Time' action='add'>" +
+        "<sort_order>" + (i + 1) + "</sort_order>" +
+        "<related_id>" +
+        "<Item type='Tx_TimeRecord' action='add'>" +
+        "<owned_by_id>" + self.id + "</owned_by_id>" +
+        "<tx_date>" + dateStr + "T00:00:00</tx_date>" +
+        "<tx_workitem>" + r.workItem.id + "</tx_workitem>" +
+        (r.project.id ? "<tx_project>" + r.project.id + "</tx_project>" : "") +
+        (r.task.id ? "<tx_activity2>" + r.task.id + "</tx_activity2>" : "") +
+        (r.task.budget
+          ? "<tx_budget_number>" + xmlEscape(r.task.budget) + "</tx_budget_number>"
+          : "") +
+        "<tx_work_hours>" + r.hours + "</tx_work_hours>" +
+        (r.desc ? "<tx_desc>" + xmlEscape(r.desc) + "</tx_desc>" : "") +
+        "<tx_direct_staff>1</tx_direct_staff>" +
+        "</Item>" +
+        "</related_id>" +
+        "</Item>"
+    )
+    .join("");
+
+  const aml =
+    "<AML><Item type='Tx_PerlWorkRecord' action='add'>" +
+    "<owned_by_id>" + self.id + "</owned_by_id>" +
+    "<tx_approver>" + approver.id + "</tx_approver>" +
+    "<tx_date>" + dateStr + "T00:00:00</tx_date>" +
+    "<tx_direct_staff>1</tx_direct_staff>" +
+    "<tx_today_hours>" + totalHours + "</tx_today_hours>" +
+    "<Relationships>" + detailXml + "</Relationships>" +
+    "</Item></AML>";
+
+  try {
+    const { status, body } = await applyItem(cred.username, cred.password, aml);
+    const fault = faultOf(body);
+    if (fault) {
+      await showAlert(
+        "PLM 新增工時",
+        `儲存失敗（${status}）：${fault}\n\n不要重複執行，避免重複建立。`
+      );
+      return;
+    }
+    const entries = sliceItems(body, "Tx_PerlWorkRecord");
+    const headerId = entries.length ? entryId(entries[0]) : null;
+
+    // 驗證：重新查詢這筆
+    let verifyText = "";
+    let verifyAml = null;
+    if (headerId) {
+      verifyAml =
+        "<AML><Item type='Tx_PerlWorkRecord' action='get' " +
+        "select='id,tx_date,state,tx_today_hours' id='" + headerId + "' /></AML>";
+      const verifyBody = await query(cred, verifyAml);
+      const v = sliceItems(verifyBody, "Tx_PerlWorkRecord");
+      if (v.length) {
+        verifyText =
+          `\n驗證：報工日期 ${String(tagValue(v[0].block, "tx_date") || "").slice(0, 10)}` +
+          `｜狀態 ${tagValue(v[0].block, "state") || "(空白)"}` +
+          `｜總工時 ${tagValue(v[0].block, "tx_today_hours") || "?"}`;
+      }
+    }
+
+    // 儲存後詢問是否送審（照 Tx_CheckNpromote4RecordBtn 的檢查與步驟）
+    let submitText = "未送審（狀態 New）";
+    const submitIdx = await pickFromList(
+      "PLM 新增工時",
+      `儲存成功\n${summary}${verifyText}\n\n要送審嗎？`,
+      ["送審", "先不要，儲存就好"]
+    );
+    if (submitIdx === 0 && headerId) {
+      // 直接人員檢查：控管預算的專案，明細預算序號不可空白
+      const missingBudget = rows.find(
+        (r) => r.project.budgetControl === "1" && !r.task.budget
+      );
+      if (missingBudget) {
+        submitText =
+          `未送審：專案任務 ${missingBudget.task.name} 的人工預算尚未填寫，` +
+          "請通知 PM 人員需挑選人工預算資訊";
+      } else {
+        const promote = await applyMethod(
+          cred,
+          "Tx_Promote4PWR",
+          "<itemtype>Tx_PerlWorkRecord</itemtype>" +
+            "<itemid>" + headerId + "</itemid>" +
+            "<to_state>InReview</to_state>"
+        );
+        if (promote.fault) {
+          submitText = `送審失敗（${promote.status}）：${promote.fault}`;
+        } else {
+          // 重建審核人員的工時審核表（送審按鈕的後續步驟）
+          const rel = await applyMethod(
+            cred,
+            "Tx_CreateRelRecord",
+            "<tx_approver>" + approver.id + "</tx_approver>"
+          );
+          // 驗證狀態
+          let stateAfter = "?";
+          try {
+            const verifyBody2 = await query(cred, verifyAml);
+            const v2 = sliceItems(verifyBody2, "Tx_PerlWorkRecord");
+            if (v2.length) stateAfter = tagValue(v2[0].block, "state") || "?";
+          } catch (e) {}
+          submitText =
+            stateAfter === "InReview"
+              ? "已送審（狀態 InReview）"
+              : `送審後狀態 ${stateAfter}，請到 PLM 確認`;
+          if (rel.fault) {
+            submitText += `\n工時審核表重建失敗（${rel.status}）：${rel.fault}`;
+          }
+        }
+      }
+    }
+
+    await showAlert(
+      "PLM 新增工時",
+      `儲存成功\n${summary}${verifyText}\n${submitText}`
+    );
+  } catch (e) {
+    await showAlert(
+      "PLM 新增工時",
+      `儲存時連線失敗：${e && e.message ? e.message : String(e)}\n\n` +
+        "不確定是否已建立，請先到 PLM 確認，不要重複執行。"
+    );
+  }
+}
+
+
+// ---------- 修改工時 ----------
+function attrValue(xml, tag, attr) {
+  const m = xml.match(new RegExp("<" + tag + "\\b[^>]*\\b" + attr + "=[\"']([^\"']*)[\"']", "i"));
+  return m ? m[1] : null;
+}
+
+async function loadDetails(cred, headerId, workItems) {
+  const aml =
+    "<AML><Item type='Tx_PerlWorkRecord_Time' action='get' select='related_id(*)'>" +
+    "<source_id>" + headerId + "</source_id></Item></AML>";
+  const body = await query(cred, aml);
+  const relByDetail = {};
+  for (const rel of sliceItems(body, "Tx_PerlWorkRecord_Time")) {
+    const rid = attrValue(rel.block, "related_id", "id") || tagValue(rel.block, "related_id");
+    if (rid) relByDetail[rid] = entryId(rel);
+  }
+  return sliceItems(body, "Tx_TimeRecord").map((e) => {
+    const workItemId = tagValue(e.block, "tx_workitem");
+    const wi = workItems.find((x) => x.id === workItemId);
+    return {
+      id: entryId(e),
+      relId: relByDetail[entryId(e)] || null,
+      isNew: false,
+      deleted: false,
+      workItem: wi || { id: workItemId, name: attrValue(e.block, "tx_workitem", "keyed_name") || "", category: "" },
+      project: {
+        id: tagValue(e.block, "tx_project"),
+        keyedName: attrValue(e.block, "tx_project", "keyed_name") || "",
+        number: (attrValue(e.block, "tx_project", "keyed_name") || "").split(" ")[0],
+      },
+      task: {
+        id: tagValue(e.block, "tx_activity2"),
+        name: attrValue(e.block, "tx_activity2", "keyed_name") || "",
+        budget: tagValue(e.block, "tx_budget_number") || "",
+      },
+      hours: Number(tagValue(e.block, "tx_work_hours")) || 0,
+      desc: tagValue(e.block, "tx_desc") || "",
+    };
+  });
+}
+
+// 刪除一筆明細：明細本體刪不掉（權限）時，改刪與表頭的連結
+async function deleteDetailRow(cred, row, headerId) {
+  let lastFault = null;
+  if (row.id) {
+    const res = await applyItem(cred.username, cred.password,
+      `<AML><Item type='Tx_TimeRecord' action='delete' id='${row.id}' /></AML>`);
+    if (!faultOf(res.body)) return null;
+    lastFault = faultOf(res.body);
+  }
+  if (row.relId) {
+    const res = await applyItem(cred.username, cred.password,
+      `<AML><Item type='Tx_PerlWorkRecord_Time' action='delete' id='${row.relId}' /></AML>`);
+    if (!faultOf(res.body)) return null;
+    lastFault = faultOf(res.body);
+    if (headerId) {
+      const res2 = await applyItem(cred.username, cred.password,
+        `<AML><Item type='Tx_PerlWorkRecord' action='edit' id='${headerId}'>` +
+        `<Relationships><Item type='Tx_PerlWorkRecord_Time' action='delete' id='${row.relId}' />` +
+        `</Relationships></Item></AML>`);
+      if (!faultOf(res2.body)) return null;
+      lastFault = faultOf(res2.body);
+    }
+  }
+  return lastFault;
+}
+
+async function pickWorkItem(cred, workItems, title) {
+  const categories = [...new Set(workItems.map((x) => x.category))];
+  const ci = await pickFromList(title, "請選擇工作類型", categories);
+  if (ci === -1) return null;
+  const inCategory = workItems.filter((x) => x.category === categories[ci]);
+  const ii = await pickFromList(title, `選擇工作項目（${categories[ci]}）`, inCategory.map((x) => x.name));
+  if (ii === -1) return null;
+  return inCategory[ii];
+}
+
+async function pickProjectTask(cred, title, initialCode) {
+  while (true) {
+    const code = await askText(title, "專案代號\n例如：P200298\n留空按確定可跳過", "專案代號", initialCode || "");
+    if (code === null) return null;
+    if (!code.trim()) {
+      return {
+        project: { id: "", number: "", keyedName: "（無專案）", budgetControl: "" },
+        task: { id: "", name: "（無專案任務）", budget: "" },
+      };
+    }
+    const project = await resolveProject(cred, code.toUpperCase());
+    if (!project) {
+      const retry = await pickFromList(title, `查不到專案代號「${code}」，要重新輸入嗎？`, ["重新輸入"]);
+      if (retry === -1) return null;
+      continue;
+    }
+    let tasks = await getProjectTasks(cred, project.id);
+    if (!tasks.length) {
+      const allTasks = await getProjectTasks(cred, project.id, true).catch(() => []);
+      if (allTasks.length) {
+        const show = await pickFromList(title,
+          `專案 ${project.keyedName} 沒有未完成的任務（共 ${allTasks.length} 個已完成）。要顯示已完成任務嗎？`,
+          ["顯示已完成任務", "重新輸入專案代號"]);
+        if (show === -1) return null;
+        if (show === 0) tasks = allTasks;
+      }
+    }
+    if (!tasks.length) {
+      const retry = await pickFromList(title, `專案 ${project.keyedName} 沒有專案任務。要不選任務直接繼續嗎？`,
+        ["不選任務，繼續", "重新輸入專案代號"]);
+      if (retry === -1) return null;
+      if (retry === 0) return { project, task: { id: "", name: "（無專案任務）", budget: "" } };
+      continue;
+    }
+    const ti = await pickFromList(title, `選擇專案任務\n${project.keyedName}`,
+      tasks.map((x) => `${x.name}（${x.state || ""}${x.budget ? "／" + x.budget : ""}）`));
+    if (ti === -1) return null;
+    return { project, task: tasks[ti] };
+  }
+}
+
+async function editRow(cred, workItems, row, rowNo) {
+  while (true) {
+    const idx = await pickFromList(
+      `修改第 ${rowNo} 筆明細`,
+      "選擇要修改的欄位",
+      [
+        `工作項目：${row.workItem.category}／${row.workItem.name}`,
+        `專案／任務：${row.project.keyedName}｜${row.task.name}`,
+        `工時：${row.hours} 小時`,
+        `工作說明：${row.desc || "(空白)"}`,
+        "刪除此筆明細",
+        "完成",
+      ]
+    );
+    if (idx === -1 || idx === 5) return "done";
+    if (idx === 4) return "delete";
+    if (idx === 0) {
+      const wi = await pickWorkItem(cred, workItems, `修改第 ${rowNo} 筆明細`);
+      if (wi) row.workItem = wi;
+    } else if (idx === 1) {
+      const pt = await pickProjectTask(cred, `修改第 ${rowNo} 筆明細`, row.project.number);
+      if (pt) { row.project = pt.project; row.task = pt.task; }
+    } else if (idx === 2) {
+      const text = await askText("工時", "輸入工時（小時）", "工時", String(row.hours));
+      if (text !== null) {
+        const value = Number(text);
+        if (isFinite(value) && value > 0 && value <= 24) row.hours = value;
+        else await showAlert("PLM 修改工時", `工時「${text}」不正確，未修改。`);
+      }
+    } else if (idx === 3) {
+      const desc = await askBigText("工作說明", row.desc);
+      if (desc !== null) row.desc = desc;
+    }
+  }
+}
+
+async function modifyTimesheet(cred) {
+  const self = await getIdentityId(cred, cred.username);
+  const workItems = await getWorkItems(cred);
+  const aml =
+    "<AML><Item type='Tx_PerlWorkRecord' action='get' maxRecords='500' orderBy='tx_date desc' " +
+    "select='id,tx_date,state,tx_today_hours,locked_by_id'>" +
+    "<owned_by_id>" + self.id + "</owned_by_id></Item></AML>";
+  const body = await query(cred, aml);
+  const records = sliceItems(body, "Tx_PerlWorkRecord").map((e) => ({
+    id: entryId(e),
+    date: (tagValue(e.block, "tx_date") || "").slice(0, 10),
+    state: tagValue(e.block, "state"),
+    hours: tagValue(e.block, "tx_today_hours"),
+    locked: tagValue(e.block, "locked_by_id"),
+  }));
+  const editable = records.filter((r) => r.state === "New" || r.state === "Return");
+  if (!editable.length) {
+    await showAlert("PLM 修改工時", "沒有可以修改的工時表（New／Return）。");
+    return;
+  }
+  const idx = await pickFromList("PLM 修改工時", "選擇要修改的工時表",
+    editable.map((r) => `${r.date}｜${r.state}｜${r.hours || 0} 小時`));
+  if (idx === -1) return;
+  const rec = editable[idx];
+  if (rec.state !== "New" && rec.state !== "Return") {
+    await showAlert("PLM 修改工時", `${rec.date} 狀態 ${rec.state}，已送審／核准的工時表不能修改。`);
+    return;
+  }
+  if (rec.locked) {
+    await showAlert("PLM 修改工時", "此單據被鎖定，請先在 PLM 解鎖。");
+    return;
+  }
+
+  const rows = await loadDetails(cred, rec.id, workItems);
+
+  while (true) {
+    const alive = rows.filter((r) => !r.deleted);
+    const total = alive.reduce((s, r) => s + r.hours, 0);
+    const options = [`修改報工日期（目前 ${rec.date}）`];
+    alive.forEach((r, i) =>
+      options.push(`${i + 1}. ${r.workItem.name}｜${r.project.number}｜${r.task.name}｜${r.hours} 小時`));
+    options.push("新增一筆明細", "儲存修改", "刪除此工時表", "⬅ 上一步");
+    const choice = await pickFromList("PLM 修改工時",
+      `${rec.date}｜${rec.state}｜總工時 ${total} 小時\n選擇明細修改，或新增／儲存`, options);
+    if (choice === -1) {
+      const confirm = await pickFromList("PLM 修改工時", "尚未儲存，要放棄修改嗎？", ["放棄修改", "繼續修改"]);
+      if (confirm === 0) return;
+      continue;
+    }
+    if (choice === alive.length + 4) {
+      const confirm = await pickFromList("PLM 修改工時", "回到工時表清單？尚未儲存的修改會放棄。", ["⬅ 上一步", "繼續修改"]);
+      if (confirm === 0) {
+        await modifyTimesheet(cred);
+        return;
+      }
+      continue;
+    }
+    if (choice === alive.length + 3) {
+      // 刪除整張工時表
+      const confirm = await pickFromList("PLM 修改工時",
+        `確定刪除 ${rec.date} 這張工時表嗎？明細會一起刪除，無法復原。`,
+        ["確定刪除", "⬅ 上一步"]);
+      if (confirm !== 0) continue;
+      // 直接刪表頭，伺服器會自動連明細一起刪（狀態須為 New）
+      const res2 = await applyItem(cred.username, cred.password,
+        `<AML><Item type='Tx_PerlWorkRecord' action='delete' id='${rec.id}' /></AML>`);
+      const fault2 = faultOf(res2.body);
+      if (fault2) {
+        await showAlert("PLM 修改工時", `刪除工時表失敗（${res2.status}）：${fault2}`);
+        continue;
+      }
+      await showAlert("PLM 修改工時", `${rec.date} 工時表已刪除`);
+      return;
+    }
+    if (choice >= 1 && choice <= alive.length) {
+      const result = await editRow(cred, workItems, alive[choice - 1], choice);
+      if (result === "delete") alive[choice - 1].deleted = true;
+      continue;
+    }
+    if (choice === 0) {
+      // 修改報工日期
+      const picked = await pickDate();
+      if (picked && picked !== rec.date) {
+        const existing = await existingHeaderOnDate(cred, picked);
+        const others = existing.filter((x) => x.id !== rec.id);
+        if (others.length) {
+          const go = await pickFromList("PLM 修改工時",
+            `${picked} 你已經有 ${others.length} 筆工時表（` +
+            others.map((x) => `${x.state || "空白"}／${x.hours || 0} 小時`).join("、") +
+            "）。還是要改到這一天嗎？", ["還是修改"]);
+          if (go === -1) continue;
+        }
+        rec.date = picked;
+      }
+      continue;
+    }
+    if (choice === alive.length + 1) {
+      // 新增明細
+      const wi = await pickWorkItem(cred, workItems, "新增明細");
+      if (!wi) continue;
+      const pt = await pickProjectTask(cred, "新增明細", alive.length ? alive[alive.length - 1].project.number : "");
+      if (!pt) continue;
+      const hoursText = await askText("新增明細", "輸入工時（小時）", "工時", "8");
+      if (hoursText === null) continue;
+      const hours = Number(hoursText);
+      if (!(isFinite(hours) && hours > 0 && hours <= 24)) {
+        await showAlert("PLM 修改工時", `工時「${hoursText}」不正確，未新增。`);
+        continue;
+      }
+      const desc = await askBigText("新增明細", "");
+      if (desc === null) continue;
+      rows.push({ id: null, isNew: true, deleted: false, workItem: wi, project: pt.project, task: pt.task, hours, desc });
+      continue;
+    }
+    // 儲存修改
+    if (!alive.length) {
+      await showAlert("PLM 修改工時", "至少要保留一筆明細。");
+      continue;
+    }
+    const deletedExisting = rows.filter((r) => r.deleted && r.id);
+    if (deletedExisting.length && rec.state === "New") {
+      // 明細本體刪不掉（權限）：重建一張只含保留明細的新表，再刪舊表
+      const approver = await getApprover(cred, self);
+      if (!approver) return;
+      const total = alive.reduce((s, r) => s + r.hours, 0);
+      const detailXml = alive.map((r, i) =>
+        "<Item type='Tx_PerlWorkRecord_Time' action='add'>" +
+        "<sort_order>" + (i + 1) + "</sort_order><related_id>" +
+        "<Item type='Tx_TimeRecord' action='add'>" +
+        "<owned_by_id>" + self.id + "</owned_by_id>" +
+        "<tx_date>" + rec.date + "T00:00:00</tx_date>" +
+        "<tx_workitem>" + r.workItem.id + "</tx_workitem>" +
+        (r.project.id ? "<tx_project>" + r.project.id + "</tx_project>" : "") +
+        (r.task.id ? "<tx_activity2>" + r.task.id + "</tx_activity2>" : "") +
+        (r.task.budget ? "<tx_budget_number>" + xmlEscape(r.task.budget) + "</tx_budget_number>" : "") +
+        "<tx_work_hours>" + r.hours + "</tx_work_hours>" +
+        (r.desc ? "<tx_desc>" + xmlEscape(r.desc) + "</tx_desc>" : "") +
+        "<tx_direct_staff>1</tx_direct_staff>" +
+        "</Item></related_id></Item>").join("");
+      const createAml =
+        "<AML><Item type='Tx_PerlWorkRecord' action='add'>" +
+        "<owned_by_id>" + self.id + "</owned_by_id>" +
+        "<tx_approver>" + approver.id + "</tx_approver>" +
+        "<tx_date>" + rec.date + "T00:00:00</tx_date>" +
+        "<tx_direct_staff>1</tx_direct_staff>" +
+        "<tx_today_hours>" + total + "</tx_today_hours>" +
+        "<Relationships>" + detailXml + "</Relationships>" +
+        "</Item></AML>";
+      const created = await applyItem(cred.username, cred.password, createAml);
+      if (faultOf(created.body)) {
+        await showAlert("PLM 修改工時", `重建工時表失敗：${faultOf(created.body)}`);
+        return;
+      }
+      const delRes = await applyItem(cred.username, cred.password,
+        `<AML><Item type='Tx_PerlWorkRecord' action='delete' id='${rec.id}' /></AML>`);
+      if (faultOf(delRes.body)) {
+        await showAlert("PLM 修改工時",
+          `新表已建立，但舊表刪除失敗：${faultOf(delRes.body)}\n請在 PLM 手動刪除舊的那張。`);
+        return;
+      }
+      await showAlert("PLM 修改工時",
+        `${rec.date} 已儲存（刪除 ${deletedExisting.length} 筆明細）\n明細 ${alive.length} 筆｜總工時 ${total} 小時｜狀態 New`);
+      return;
+    }
+    if (deletedExisting.length) {
+      // Return 狀態不能刪表重建：把要刪的明細工時改 0
+      for (const r of deletedExisting) {
+        const res = await applyItem(cred.username, cred.password,
+          `<AML><Item type='Tx_TimeRecord' action='edit' id='${r.id}'>` +
+          `<tx_work_hours>0</tx_work_hours><tx_desc>（已刪除）</tx_desc></Item></AML>`);
+        if (faultOf(res.body)) {
+          await showAlert("PLM 修改工時", `刪除明細失敗：${faultOf(res.body)}`);
+          return;
+        }
+      }
+    }
+    const items = [];
+    for (const r of rows) {
+      if (!r.deleted && !r.isNew) {
+        items.push(
+          `<Item type='Tx_TimeRecord' action='edit' id='${r.id}'>` +
+          `<tx_workitem>${r.workItem.id}</tx_workitem>` +
+          (r.project.id ? `<tx_project>${r.project.id}</tx_project>` : "") +
+          (r.task.id ? `<tx_activity2>${r.task.id}</tx_activity2>` : "") +
+          (r.task.budget ? `<tx_budget_number>${xmlEscape(r.task.budget)}</tx_budget_number>` : "") +
+          `<tx_work_hours>${r.hours}</tx_work_hours>` +
+          `<tx_date>${rec.date}T00:00:00</tx_date>` +
+          `<tx_desc>${xmlEscape(r.desc || "")}</tx_desc></Item>`
+        );
+      }
+    }
+    const newRows = alive.filter((r) => r.isNew);
+    let relXml = "";
+    if (newRows.length) {
+      relXml = "<Relationships>" + newRows.map((r, i) =>
+        `<Item type='Tx_PerlWorkRecord_Time' action='add'><sort_order>${alive.length + i + 1}</sort_order>` +
+        `<related_id><Item type='Tx_TimeRecord' action='add'>` +
+        `<owned_by_id>${self.id}</owned_by_id>` +
+        `<tx_date>${rec.date}T00:00:00</tx_date>` +
+        `<tx_workitem>${r.workItem.id}</tx_workitem>` +
+        (r.project.id ? `<tx_project>${r.project.id}</tx_project>` : "") +
+        (r.task.id ? `<tx_activity2>${r.task.id}</tx_activity2>` : "") +
+        (r.task.budget ? `<tx_budget_number>${xmlEscape(r.task.budget)}</tx_budget_number>` : "") +
+        `<tx_work_hours>${r.hours}</tx_work_hours>` +
+        (r.desc ? `<tx_desc>${xmlEscape(r.desc)}</tx_desc>` : "") +
+        `<tx_direct_staff>1</tx_direct_staff>` +
+        `</Item></related_id></Item>`).join("") + "</Relationships>";
+    }
+    if (relXml) {
+      items.push(
+        `<Item type='Tx_PerlWorkRecord' action='edit' id='${rec.id}'>${relXml}</Item>`
+      );
+    }
+    // 第一階段：明細修改／新增／刪除
+    if (items.length) {
+      const saveAml = "<AML>" + items.join("") + "</AML>";
+      const { status, body: saveBody } = await applyItem(cred.username, cred.password, saveAml);
+      const fault = faultOf(saveBody);
+      if (fault) {
+        await showAlert("PLM 修改工時", `儲存失敗（${status}）：${fault}`);
+        return;
+      }
+    }
+    // 第二階段：單獨更新表頭總工時（與明細同一批送出會被舊值蓋掉）
+    const totalAml =
+      "<AML><Item type='Tx_PerlWorkRecord' action='edit' id='" + rec.id + "'>" +
+      "<tx_today_hours>" + total + "</tx_today_hours>" +
+      "<tx_date>" + rec.date + "T00:00:00</tx_date></Item></AML>";
+    const totalRes = await applyItem(cred.username, cred.password, totalAml);
+    const totalFault = faultOf(totalRes.body);
+    // 驗證總工時
+    let totalAfter = "?";
+    try {
+      const verifyBody = await query(cred,
+        "<AML><Item type='Tx_PerlWorkRecord' action='get' select='id,tx_today_hours,state'><id>" +
+        rec.id + "</id></Item></AML>");
+      const v = sliceItems(verifyBody, "Tx_PerlWorkRecord");
+      if (v.length) totalAfter = tagValue(v[0].block, "tx_today_hours");
+    } catch (e) {}
+    await showAlert("PLM 修改工時",
+      `${rec.date} 修改儲存成功\n明細 ${alive.length} 筆｜總工時 ${total} 小時（驗證：${totalAfter}）｜狀態 ${rec.state}` +
+      (totalFault ? `\n總工時更新失敗：${totalFault}` : "") +
+      ``);
+    return;
+  }
+}
+
+// ---------- 送審工時 ----------
+async function submitTimesheet(cred) {
+  const self = await getIdentityId(cred, cred.username);
+  const aml =
+    "<AML><Item type='Tx_PerlWorkRecord' action='get' maxRecords='500' orderBy='tx_date desc' " +
+    "select='id,tx_date,state,tx_today_hours,tx_approver,locked_by_id'>" +
+    "<owned_by_id>" + self.id + "</owned_by_id></Item></AML>";
+  const body = await query(cred, aml);
+  const records = sliceItems(body, "Tx_PerlWorkRecord")
+    .map((e) => ({
+      id: entryId(e),
+      date: (tagValue(e.block, "tx_date") || "").slice(0, 10),
+      state: tagValue(e.block, "state"),
+      hours: tagValue(e.block, "tx_today_hours"),
+      approver: tagValue(e.block, "tx_approver"),
+      locked: tagValue(e.block, "locked_by_id"),
+    }))
+    .filter((r) => r.state === "New" || r.state === "Return");
+  if (!records.length) {
+    await showAlert("PLM 送審工時", "沒有未送審（New／Return）的工時表。");
+    return;
+  }
+  const workItems = await getWorkItems(cred);
+  let rec = null;
+  while (!rec) {
+    const idx = await pickFromList("PLM 送審工時", "選擇要送審的工時表",
+      records.map((r) => `${r.date}｜${r.state}｜${r.hours || 0} 小時`));
+    if (idx === -1) return;
+    const candidate = records[idx];
+    // 先跳明細確認，不直接送審
+    const details = await loadDetails(cred, candidate.id, workItems);
+    const detailTotal = details.reduce((s, r) => s + r.hours, 0);
+    const detailText = formatDetails(details);
+    const confirm = await pickFromList("PLM 送審工時",
+      `📅 ${candidate.date}｜${candidate.state}\n────────────\n${detailText}\n────────────\n明細總工時：${detailTotal} 小時` +
+      (String(detailTotal) !== String(candidate.hours)
+        ? `（表頭總工時 ${candidate.hours} 小時，不一致）` : "") +
+      `\n\n確定送審嗎？`,
+      ["確定送審", "⬅ 上一步"]);
+    if (confirm === 0) rec = candidate;
+    else if (confirm === -1) return;
+    // 上一步：回到清單重選
+  }
+  if (rec.locked) {
+    await showAlert("PLM 送審工時", "請先儲存並解鎖此單據再重新執行程式");
+    return;
+  }
+  const promote = await applyMethod(cred, "Tx_Promote4PWR",
+    "<itemtype>Tx_PerlWorkRecord</itemtype><itemid>" + rec.id + "</itemid><to_state>InReview</to_state>");
+  if (promote.fault) {
+    await showAlert("PLM 送審工時", `送審失敗（${promote.status}）：${promote.fault}`);
+    return;
+  }
+  let relText = "";
+  if (rec.approver) {
+    const rel = await applyMethod(cred, "Tx_CreateRelRecord", "<tx_approver>" + rec.approver + "</tx_approver>");
+    if (rel.fault) relText = `\n工時審核表重建失敗（${rel.status}）：${rel.fault}`;
+  }
+  const verifyBody = await query(cred,
+    "<AML><Item type='Tx_PerlWorkRecord' action='get' select='id,state'><id>" + rec.id + "</id></Item></AML>");
+  const v = sliceItems(verifyBody, "Tx_PerlWorkRecord");
+  const stateAfter = v.length ? tagValue(v[0].block, "state") : "?";
+  await showAlert("PLM 送審工時",
+    `${rec.date}｜${rec.hours || 0} 小時\n狀態：${rec.state} → ${stateAfter}${relText}`);
+}
+
+
+// ---------- 特殊功能：InReview 退回 Return ----------
+async function reviewTimesheet(cred) {
+  // 輸入員工編號或名字
+  let keyword = null;
+  let employee = null;
+  const saved = loadEmployees();
+  if (saved.length) {
+    const pick = await pickFromList("PLM 工時審核", "選擇員工，或自行輸入",
+      saved.map((e) => e.keyedName).concat(["自行輸入"]));
+    if (pick === -1) return;
+    if (pick < saved.length) employee = saved[pick];
+  }
+  while (!employee) {
+    const input = await askText("PLM 工時審核",
+      "輸入員工編號或名字（例如 123456 或 王小明）", "員工編號／名字", "");
+    if (input === null) return;
+    keyword = input.replace(/\*/g, "").trim();
+    if (!keyword) continue;
+    let candidates = [];
+    for (const field of ["name", "keyed_name"]) {
+      if (candidates.length) break;
+      const aml =
+        "<AML><Item type='Identity' action='get' maxRecords='50' select='id,keyed_name'>" +
+        "<" + field + " condition='like'>%" + xmlEscape(keyword) + "%</" + field + ">" +
+        "</Item></AML>";
+      try {
+        const body = await query(cred, aml);
+        candidates = sliceItems(body, "Identity").map((e) => ({
+          id: entryId(e),
+          keyedName: tagValue(e.block, "keyed_name"),
+        })).filter((x) => x.keyedName);
+      } catch (e) {
+        candidates = [];
+      }
+    }
+    if (!candidates.length) {
+      const again = await pickFromList("PLM 工時審核",
+        `查不到「${keyword}」，請重新輸入`, ["重新輸入"]);
+      if (again === -1) return;
+      continue;
+    }
+    if (candidates.length === 1) {
+      employee = candidates[0];
+    } else {
+      const idx = await pickFromList("PLM 工時審核", "選擇員工",
+        candidates.map((c) => c.keyedName));
+      if (idx === -1) continue;
+      employee = candidates[idx];
+    }
+  }
+
+  const now = new Date();
+  const monthStart = fmtDate(new Date(now.getFullYear(), now.getMonth(), 1));
+  const monthEnd = fmtDate(new Date(now.getFullYear(), now.getMonth() + 1, 0));
+  let from = monthStart;
+  let to = monthEnd;
+  let label = `當月（${from} ～ ${to}）`;
+
+  while (true) {
+    const aml =
+      "<AML><Item type='Tx_PerlWorkRecord' action='get' maxRecords='500' orderBy='tx_date desc' " +
+      "select='id,tx_date,state,tx_today_hours,tx_approver,locked_by_id'>" +
+      "<owned_by_id>" + employee.id + "</owned_by_id></Item></AML>";
+    let records = [];
+    try {
+      const body = await query(cred, aml);
+      records = sliceItems(body, "Tx_PerlWorkRecord").map((e) => ({
+        id: entryId(e),
+        date: (tagValue(e.block, "tx_date") || "").slice(0, 10),
+        state: tagValue(e.block, "state") || "(空白)",
+        hours: Number(tagValue(e.block, "tx_today_hours")) || 0,
+        approver: attrValue(e.block, "tx_approver", "keyed_name") || "",
+        locked: attrValue(e.block, "locked_by_id", "keyed_name") || "",
+      }));
+    } catch (e) {
+      if (!/No items/i.test(e.message || "")) throw e;
+    }
+    const inRange = records
+      .filter((r) => r.date >= from && r.date <= to)
+      .sort((a, b) => (a.date < b.date ? -1 : 1));
+    const nonApproved = inRange.filter((r) => r.state !== "Approved");
+    const eligible = nonApproved.filter((r) =>
+      r.state === "InReview" && r.hours === 8 &&
+      r.approver.startsWith(cred.username) && !r.locked);
+    const reasonOf = (r) => {
+      if (r.state === "Approved") return "已核准";
+      if (eligible.includes(r)) return "可核准";
+      if (r.state === "New" || r.state === "Return") return "尚未送審";
+      if (r.hours !== 8) return "工時不是 8";
+      if (r.locked) return "被鎖定";
+      if (!r.approver.startsWith(cred.username)) return "審核人員不是你";
+      return "只回報";
+    };
+
+    const options = inRange.map((r) =>
+      `${r.date}｜${r.state}｜${r.hours} 小時｜${reasonOf(r)}`);
+    if (eligible.length) options.push(`✅ 核准符合條件的 ${eligible.length} 筆`);
+    options.push("選擇日期", "選擇範圍", "回當月", "換一位員工");
+    const idx = await pickFromList("PLM 工時審核",
+      `員工　${employee.keyedName}\n📅 ${label}\n共 ${inRange.length} 筆・非 Approved ${nonApproved.length} 筆・可核准 ${eligible.length} 筆` +
+      (inRange.length ? "\n點一筆看明細" : "\n（這個範圍沒有工時表）"),
+      options);
+    if (idx === -1) return;
+    if (idx < inRange.length) {
+      const rec = inRange[idx];
+      const workItems = await getWorkItems(cred);
+      const details = await loadDetails(cred, rec.id, workItems);
+      const detailOptions = [];
+      if (rec.state === "InReview") detailOptions.push("核准此筆", "退回此筆");
+      detailOptions.push("⬅ 上一步");
+      const act = await pickFromList("PLM 工時審核",
+        `📅 ${rec.date}｜${rec.state}｜${reasonOf(rec)}\n────────────\n${formatDetails(details)}\n────────────\n總工時：${rec.hours} 小時` +
+        (rec.state === "New" || rec.state === "Return"
+          ? "\n\n尚未送審，無法核准／退回" : ""),
+        detailOptions);
+      if (rec.state === "InReview" && act === 0) {
+        const confirm = await pickFromList("PLM 工時審核",
+          `確定核准 ${employee.keyedName} ${rec.date}（${rec.hours} 小時）嗎？`,
+          ["確定核准", "⬅ 上一步"]);
+        if (confirm === 0) {
+          const { status, fault } = await applyMethod(cred, "Tx_Promote4PWR",
+            "<itemtype>Tx_PerlWorkRecord</itemtype>" +
+            "<itemid>" + xmlEscape(rec.id) + "</itemid>" +
+            "<to_state>Approved</to_state>");
+          await showAlert("PLM 工時審核", fault
+            ? `${rec.date} 核准失敗（${status}）：${fault}`
+            : `${employee.keyedName}\n${rec.date}｜${rec.hours} 小時\n狀態：InReview → Approved`);
+        }
+      } else if (rec.state === "InReview" && act === 1) {
+        const confirm = await pickFromList("PLM 工時審核",
+          `確定退回 ${employee.keyedName} ${rec.date}（${rec.hours} 小時）嗎？`,
+          ["確定退回", "⬅ 上一步"]);
+        if (confirm === 0) {
+          const { status, fault } = await applyMethod(cred, "Tx_Promote4PWR",
+            "<itemtype>Tx_PerlWorkRecord</itemtype>" +
+            "<itemid>" + xmlEscape(rec.id) + "</itemid>" +
+            "<to_state>Return</to_state><tx_return>退回修改</tx_return>");
+          await showAlert("PLM 工時審核", fault
+            ? `${rec.date} 退回失敗（${status}）：${fault}`
+            : `${employee.keyedName}\n${rec.date}｜${rec.hours} 小時\n狀態：InReview → Return`);
+        }
+      }
+      continue;
+    }
+    if (eligible.length && idx === inRange.length) {
+      const confirm = await pickFromList("PLM 工時審核",
+        `要核准 ${employee.keyedName} 以下 ${eligible.length} 筆嗎？\n` +
+        eligible.map((r) => `${r.date}｜${r.hours} 小時`).join("\n"),
+        ["確定核准", "⬅ 上一步"]);
+      if (confirm !== 0) continue;
+      const results = [];
+      for (const r of eligible) {
+        const { status, fault } = await applyMethod(cred, "Tx_Promote4PWR",
+          "<itemtype>Tx_PerlWorkRecord</itemtype>" +
+          "<itemid>" + xmlEscape(r.id) + "</itemid>" +
+          "<to_state>Approved</to_state>");
+        results.push(fault
+          ? `${r.date}：核准失敗（${status}）${fault}`
+          : `${r.date}：已核准`);
+      }
+      await showAlert("PLM 工時審核",
+        `${employee.keyedName}\n` + results.join("\n"));
+      continue;
+    }
+    const base = inRange.length + (eligible.length ? 1 : 0);
+    if (idx === base) {
+      const picked = await pickDate();
+      if (picked) { from = picked; to = picked; label = picked; }
+      continue;
+    }
+    if (idx === base + 1) {
+      const goStart = await pickFromList("PLM 工時審核",
+        "第 1 步：選擇起始日期", ["選擇起始日期"]);
+      if (goStart === -1) continue;
+      const start = await pickDate();
+      if (!start) continue;
+      const goEnd = await pickFromList("PLM 工時審核",
+        `起始日期：${start}\n第 2 步：選擇結束日期`, ["選擇結束日期"]);
+      if (goEnd === -1) continue;
+      const end = await pickDate();
+      if (!end) continue;
+      from = start <= end ? start : end;
+      to = start <= end ? end : start;
+      label = `${from} ～ ${to}`;
+      continue;
+    }
+    if (idx === base + 2) {
+      from = monthStart; to = monthEnd;
+      label = `當月（${from} ～ ${to}）`;
+      continue;
+    }
+    // 換一位員工
+    await reviewTimesheet(cred);
+    return;
+  }
+}
+
+
+// ---------- 員工管理 ----------
+const KEY_EMPLOYEES = "plm_employees";
+function loadEmployees() {
+  try {
+    if (!Keychain.contains(KEY_EMPLOYEES)) return [];
+    return JSON.parse(Keychain.get(KEY_EMPLOYEES)) || [];
+  } catch (e) { return []; }
+}
+function saveEmployees(list) {
+  Keychain.set(KEY_EMPLOYEES, JSON.stringify(list));
+}
+
+async function findEmployee(cred, keyword) {
+  let candidates = [];
+  for (const field of ["name", "keyed_name"]) {
+    if (candidates.length) break;
+    const aml =
+      "<AML><Item type='Identity' action='get' maxRecords='50' select='id,keyed_name'>" +
+      "<" + field + " condition='like'>%" + xmlEscape(keyword) + "%</" + field + ">" +
+      "</Item></AML>";
+    try {
+      const body = await query(cred, aml);
+      candidates = sliceItems(body, "Identity").map((e) => ({
+        id: entryId(e),
+        keyedName: tagValue(e.block, "keyed_name"),
+      })).filter((x) => x.keyedName);
+    } catch (e) { candidates = []; }
+  }
+  if (!candidates.length) return null;
+  if (candidates.length === 1) return candidates[0];
+  const idx = await pickFromList("PLM 員工管理", "選擇員工",
+    candidates.map((c) => c.keyedName));
+  return idx === -1 ? null : candidates[idx];
+}
+
+async function manageEmployees(cred) {
+  while (true) {
+    const list = loadEmployees();
+    const options = list.map((e) => e.keyedName);
+    options.push("新增員工");
+    const idx = await pickFromList("PLM 員工管理",
+      list.length ? `已儲存 ${list.length} 位員工\n點一位可刪除` : "尚未儲存任何員工",
+      options);
+    if (idx === -1) return;
+    if (idx < list.length) {
+      const emp = list[idx];
+      const act = await pickFromList("PLM 員工管理", emp.keyedName,
+        ["刪除此員工", "⬅ 上一步"]);
+      if (act === 0) {
+        list.splice(idx, 1);
+        saveEmployees(list);
+      }
+      continue;
+    }
+    const input = await askText("PLM 員工管理",
+      "輸入員工編號或名字（例如 123456 或 王小明）", "員工編號／名字", "");
+    if (input === null) continue;
+    const keyword = input.replace(/\*/g, "").trim();
+    if (!keyword) continue;
+    const emp = await findEmployee(cred, keyword);
+    if (!emp) {
+      await showAlert("PLM 員工管理", `查不到「${keyword}」，未新增。`);
+      continue;
+    }
+    if (list.some((e) => e.id === emp.id)) {
+      await showAlert("PLM 員工管理", `${emp.keyedName} 已在清單中。`);
+      continue;
+    }
+    list.push(emp);
+    saveEmployees(list);
+    await showAlert("PLM 員工管理", `已新增 ${emp.keyedName}`);
+  }
+}
+
+// ---------- 主選單 ----------
+function weeklyReason(r, cred) {
+  if (r.state === "Approved") return "已核准";
+  if (r.state === "New") return "尚未送審";
+  if (r.state === "InModify") return "修改中";
+  if (r.state === "InReview") {
+    if (r.locked) return "被鎖定";
+    if (r.dephead && !r.dephead.startsWith(cred.username)) return "直屬主管不是你";
+    return "可核准";
+  }
+  return "只查詢";
+}
+
+async function promoteReview(cred, title, itemtype, r, approve) {
+  if (r.state !== "InReview") {
+    await showAlert(title, `目前狀態 ${r.state}，${weeklyReason(r, cred)}，無法${approve ? "核准" : "退回"}`);
+    return false;
+  }
+  const toState = approve ? "Approved" : "InModify";
+  const confirm = await pickFromList(title,
+    `確定${approve ? "核准" : "退回"} ${r.date} 嗎？`, ["確定", "⬅ 上一步"], true);
+  if (confirm !== 0) return false;
+  const { status, fault } = await applyMethod(cred, "Tx_Promote4PWR",
+    "<itemtype>" + itemtype + "</itemtype>" +
+    "<itemid>" + xmlEscape(r.id) + "</itemid>" +
+    "<to_state>" + toState + "</to_state>");
+  await showAlert(title, fault
+    ? `${r.date} ${approve ? "核准" : "退回"}失敗（${status}）：${fault}`
+    : `${r.date}\n狀態：InReview → ${toState}`);
+  return !fault;
+}
+
+async function copyMenu(title, fullText, sections, review) {
+  let first = true;
+  while (true) {
+    if (first) { await showAlert(title, fullText); first = false; }
+    const opts = ["複製全部", "複製單段"];
+    if (review) opts.push("核准此筆", "退回此筆");
+    opts.push("⬅ 上一步");
+    const idx = await pickFromList(title, "選擇動作", opts, true);
+    if (idx === 0) { Pasteboard.copy(fullText); const a=new Alert(); a.title=title; a.message="已複製全部"; a.addAction("好"); await a.present(); }
+    else if (idx === 1) {
+      const labels = sections.map((s) => s[0]);
+      const si = await pickFromList(title, "選擇要複製的段落", labels);
+      if (si >= 0) {
+        Pasteboard.copy(sections[si][1]);
+        const a=new Alert(); a.title=title; a.message="已複製【"+labels[si]+"】"; a.addAction("好"); await a.present();
+      }
+    } else if (review && (idx === 2 || idx === 3)) {
+      if (await review(idx === 2)) return;
+    } else return;
+  }
+}
+
+async function weeklyReport(cred) {
+  outer: while (true) {
+  let employee = null;
+  const saved = loadEmployees();
+  if (saved.length) {
+    const pick = await pickFromList("行政週報", "選擇填表人，或自行輸入",
+      saved.map((e) => e.keyedName).concat(["自行輸入"]));
+    if (pick === -1) return;
+    if (pick < saved.length) employee = saved[pick];
+  }
+  while (!employee) {
+    const input = await askText("行政週報",
+      "輸入員工編號或名字\n例如：123456 或 王小明", "員工編號／名字", "");
+    if (input === null) return;
+    const keyword = input.replace(/\*/g, "").trim();
+    if (!keyword) continue;
+    employee = await findEmployee(cred, keyword);
+    if (!employee) {
+      const again = await pickFromList("行政週報", `查不到「${keyword}」，請重新輸入`, ["重新輸入"]);
+      if (again === -1) return;
+      continue;
+    }
+  }
+  const no = (employee.keyedName || "").split(" ")[0];
+  let records = [];
+  try {
+    const aml = "<AML><Item type='Tx_Admin_Weekly' action='get' maxRecords='100' orderBy='tx_date desc'>" +
+      "<keyed_name condition='like'>%" + xmlEscape(no) + "%</keyed_name></Item></AML>";
+    const body = await query(cred, aml);
+    records = sliceItems(body, "Tx_Admin_Weekly").map((e) => ({
+      id: entryId(e),
+      date: (tagValue(e.block, "tx_date") || "").slice(0, 10),
+      state: tagValue(e.block, "state") || "",
+      dephead: attrValue(e.block, "tx_dephead", "keyed_name") || "",
+      locked: attrValue(e.block, "locked_by_id", "keyed_name") || "",
+      block: e.block,
+    })).filter((r) => r.date);
+  } catch (e) {
+    if (!/No items/i.test(e.message || "")) {
+      await showAlert("行政週報", "查詢失敗\n" + e.message);
+      return;
+    }
+  }
+  if (!records.length) {
+    await showAlert("行政週報", `填表人　${employee.keyedName}\n查不到行政週報`);
+    return;
+  }
+  while (true) {
+    const idx = await pickFromList("行政週報",
+      `填表人　${employee.keyedName}\n共 ${records.length} 筆，點一筆看內容`,
+      records.map((r) => `${r.date}｜${r.state}｜${weeklyReason(r, cred)}`));
+    if (idx === -1) continue outer;
+    const r = records[idx];
+    const fields = [
+      ["本週執行進度", "tx_execution_prog"], ["本週執行進度2", "tx_execution_prog2"],
+      ["本週執行進度3", "tx_execution_prog3"], ["預定進度", "tx_scheduled_prog"],
+      ["下週預定執行進度", "tx_scheduled_prog_nw"], ["下週預定執行進度2", "tx_scheduled_prog_nw2"],
+      ["下週預定執行進度3", "tx_scheduled_prog_nw3"], ["本週重要記事", "tx_important_note"],
+      ["提案改善建議", "tx_experience"],
+    ];
+    const parts = [`📅 ${r.date}｜${r.state}`, `填表人　${employee.keyedName}`];
+    for (const [label, tag] of fields) {
+      const v = tagValue(r.block, tag);
+      if (v) parts.push(`────────────\n【${label}】\n${v}`);
+    }
+    const sections = fields.filter(([label, tag]) => tagValue(r.block, tag))
+      .map(([label, tag]) => [label, tagValue(r.block, tag)]);
+    await copyMenu("行政週報", parts.join("\n") + "\n\n判斷：" + weeklyReason(r, cred), sections,
+      (approve) => promoteReview(cred, "行政週報", "Tx_Admin_Weekly", r, approve));
+  }
+  }
+}
+
+async function constructionDaily(cred) {
+  outer: while (true) {
+    const input = await askText("工程日報／週報",
+      "輸入專案代號\n例如：P200298", "專案代號", "");
+    if (input === null) return;
+    const code = input.trim().toUpperCase();
+    if (!code) continue;
+    const countInput = await askText("工程日報／週報",
+      "顯示筆數", "筆數", "10");
+    if (countInput === null) continue outer;
+    let limit = parseInt(countInput, 10);
+    if (!limit || limit < 1) limit = 10;
+    if (limit > 500) limit = 500;
+    let records = [];
+    try {
+      const aml = "<AML><Item type='Tx_ConstructionDaily' action='get' maxRecords='" + limit + "' orderBy='tx_date desc'>" +
+        "<keyed_name condition='like'>%" + xmlEscape(code) + "%</keyed_name></Item></AML>";
+      const body = await query(cred, aml);
+      records = sliceItems(body, "Tx_ConstructionDaily").map((e) => ({
+        id: entryId(e),
+        date: (tagValue(e.block, "tx_date") || "").slice(0, 10),
+        state: tagValue(e.block, "state") || "",
+        cls: tagValue(e.block, "classification") || "",
+        owner: attrValue(e.block, "owned_by_id", "keyed_name") || "",
+        dephead: attrValue(e.block, "tx_dephead", "keyed_name") || "",
+        locked: attrValue(e.block, "locked_by_id", "keyed_name") || "",
+        keyedName: tagValue(e.block, "keyed_name") || "",
+        block: e.block,
+      })).filter((r) => r.date);
+    } catch (e) {
+      if (!/No items/i.test(e.message || "")) {
+        await showAlert("工程日報／週報", "查詢失敗\n" + e.message);
+        continue;
+      }
+    }
+    if (!records.length) {
+      const again = await pickFromList("工程日報／週報",
+        `專案「${code}」查不到工程日報／週報`, ["重新輸入"]);
+      if (again === -1) return;
+      continue;
+    }
+    let asc = false;
+    while (true) {
+      const sorted = records.slice().sort((a, b) =>
+        asc ? (a.date < b.date ? -1 : 1) : (a.date > b.date ? -1 : 1));
+      const options = sorted.map((r) =>
+        `${r.date}｜${r.state}｜${r.owner}${r.cls ? "｜" + r.cls : ""}`);
+      options.push(asc ? "排序：舊 → 新（點切換）" : "排序：新 → 舊（點切換）");
+      const idx = await pickFromList("工程日報／週報",
+        `專案　${code}\n共 ${records.length} 筆，點一筆看內容`, options);
+      if (idx === -1) continue outer;
+      if (idx === sorted.length) { asc = !asc; continue; }
+      const r = sorted[idx];
+      const fields = [
+        ["執行進度", "tx_execution_prog"], ["工程實際進度說明", "tx_actual_des"],
+        ["工程預定進度說明", "tx_reservation_des"], ["預定進度", "tx_scheduled_prog"],
+        ["下週預定進度", "tx_scheduled_prog_nw"], ["現場問題", "tx_field_problem"],
+        ["問題與對策", "tx_problems"], ["追蹤問題", "tx_tracking"],
+        ["業主交辦事項", "tx_owne_delivery"], ["工程記要", "tx_engineering_note"],
+        ["重要記事", "tx_important_note"], ["試車概要", "tx_summary"],
+        ["水質數據", "tx_water_monitoring"], ["用料明細", "tx_material_detail"],
+        ["維修紀錄", "tx_maintenance"], ["追加項目討論", "tx_actual_fu"],
+        ["心得", "tx_experience"],
+      ];
+      const parts = [`📅 ${r.date}｜${r.state}`, r.keyedName,
+        `填表人　${r.owner}`, `判斷　${weeklyReason(r, cred)}`];
+      for (const [label, tag] of fields) {
+        const v = tagValue(r.block, tag);
+        if (v) parts.push(`────────────\n【${label}】\n${v}`);
+      }
+      const sections = fields.filter(([label, tag]) => tagValue(r.block, tag))
+        .map(([label, tag]) => [label, tagValue(r.block, tag)]);
+      await copyMenu("工程日報／週報", parts.join("\n"), sections,
+        (approve) => promoteReview(cred, "工程日報／週報", "Tx_ConstructionDaily", r, approve));
+    }
+  }
+}
+
+async function strokeMenu(cred) {
+  while (true) {
+    const idx = await pickFromList("行程單", "選擇功能", ["查詢行程單", "新增行程單"]);
+    if (idx === -1) return;
+    if (idx === 0) await strokeQuery(cred);
+    else await strokeAdd(cred);
+  }
+}
+
+async function strokeQuery(cred) {
+  outer: while (true) {
+    const dateStr = await pickDate();
+    if (!dateStr) return;
+    const who = await askText("行程單",
+      "輸入人員（編號或名字）\n留空查全部", "人員", "");
+    if (who === null) continue outer;
+    const keyword = who.replace(/\*/g, "").trim();
+    let records = [];
+    try {
+      let aml = "<AML><Item type='Tx_Stroke' action='get' maxRecords='500' orderBy='tx_date desc'>" +
+        "<tx_date condition='like'>" + dateStr + "%</tx_date>";
+      if (keyword) aml += "<keyed_name condition='like'>%" + xmlEscape(keyword) + "%</keyed_name>";
+      aml += "</Item></AML>";
+      const body = await query(cred, aml);
+      records = sliceItems(body, "Tx_Stroke").map((e) => ({
+        date: (tagValue(e.block, "tx_date") || "").slice(0, 10),
+        owner: attrValue(e.block, "owned_by_id", "keyed_name") || "",
+        name: tagValue(e.block, "tx_name") || "",
+        dining: tagValue(e.block, "tx_dining") === "1" ? "用餐" : "不用餐",
+        lunch: tagValue(e.block, "tx_lunch_choice") || "",
+        week: tagValue(e.block, "tx_week") || "",
+      })).filter((r) => r.date);
+    } catch (e) {
+      if (!/No items/i.test(e.message || "")) {
+        await showAlert("行程單", "查詢失敗\n" + e.message);
+        continue;
+      }
+    }
+    if (!records.length) {
+      const again = await pickFromList("行程單",
+        `${dateStr}${keyword ? "「" + keyword + "」" : ""} 查不到行程單`, ["重新查詢"]);
+      if (again === -1) return;
+      continue;
+    }
+    while (true) {
+      const idx = await pickFromList("行程單",
+        `📅 ${dateStr}（${records[0].week}）\n共 ${records.length} 筆`,
+        records.map((r) => `${r.owner}｜${r.name || "（無說明）"}｜${r.dining}${r.lunch ? "｜" + r.lunch : ""}`));
+      if (idx === -1) continue outer;
+      const r = records[idx];
+      await showAlert("行程單",
+        `📅 ${r.date}（${r.week}）\n員工　${r.owner}\n行程　${r.name || "（無說明）"}\n${r.dining}${r.lunch ? "｜午餐 " + r.lunch : ""}`);
+    }
+  }
+}
+
+async function strokeAdd(cred) {
+  const dateStr = await pickDate();
+  if (!dateStr) return;
+  const name = await askText("行程單", "行程說明\n例如：休假／出差／會議", "行程說明", "");
+  if (name === null) return;
+  const diningIdx = await pickFromList("行程單", "是否用餐", ["用餐", "不用餐"]);
+  if (diningIdx === -1) return;
+  const lunchOptions = ["合菜", "A", "B", "C", "D", "E", "F", "G", "H", "無"];
+  const lunchIdx = await pickFromList("行程單", "午餐偏好", lunchOptions);
+  if (lunchIdx === -1) return;
+  const lunch = lunchOptions[lunchIdx] === "無" ? "" : lunchOptions[lunchIdx];
+  const self = await getIdentityId(cred, cred.username);
+  const approver = await getApprover(cred, self);
+  const week = "日一二三四五六"[new Date(dateStr + "T00:00:00").getDay()];
+  const confirm = await pickFromList("行程單",
+    `📅 ${dateStr}（${week}）\n員工　${self.keyedName}\n行程　${name || "（無說明）"}\n${diningIdx === 0 ? "用餐" : "不用餐"}${lunch ? "｜午餐 " + lunch : ""}`,
+    ["確定新增", "⬅ 上一步"], true);
+  if (confirm !== 0) return;
+  const aml = "<AML><Item type='Tx_Stroke' action='add'>" +
+    "<owned_by_id>" + self.id + "</owned_by_id>" +
+    "<tx_dephead>" + approver.id + "</tx_dephead>" +
+    "<tx_date>" + dateStr + "T00:00:00</tx_date>" +
+    "<tx_week>" + week + "</tx_week>" +
+    "<tx_owned_name>" + xmlEscape(self.keyedName) + "</tx_owned_name>" +
+    (name ? "<tx_name>" + xmlEscape(name) + "</tx_name>" : "") +
+    "<tx_dining>" + (diningIdx === 0 ? "1" : "0") + "</tx_dining>" +
+    (lunch ? "<tx_lunch_choice>" + xmlEscape(lunch) + "</tx_lunch_choice>" : "") +
+    "</Item></AML>";
+  const { status, body, fault } = await applyItem(cred.username, cred.password, aml);
+  await showAlert("行程單", fault
+    ? `新增失敗（${status}）：${fault}\n請勿重複執行，先查詢確認`
+    : `已新增行程單\n📅 ${dateStr}（${week}）\n${self.keyedName}｜${name || "（無說明）"}`);
+}
+
+async function main() {
+  const cred = await getCredentials();
+  if (!cred) {
+    await showAlert("PLM 工時", "已取消，沒有送出任何請求。");
+    return;
+  }
+  while (true) {
+    const idx = await pickFromList("PLM 工時", "選擇功能", ["新增工時", "修改工時", "送審工時", "工時審核", "行政週報", "工程日報／週報", "行程單", "員工管理"]);
+    if (idx === -1) return;
+    try {
+      if (idx === 0) await addTimesheet(cred);
+      else if (idx === 1) await modifyTimesheet(cred);
+      else if (idx === 2) await submitTimesheet(cred);
+      else if (idx === 3) await reviewTimesheet(cred);
+      else if (idx === 4) await weeklyReport(cred);
+      else if (idx === 5) await constructionDaily(cred);
+      else if (idx === 6) await strokeMenu(cred);
+      else await manageEmployees(cred);
+    } catch (e) {
+      if (!e || e.message !== "__END__") throw e;
+      return;
+    }
+  }
+}
+
+
+document.getElementById("start").onclick = async () => {
+  try { await main(); } catch (e) {
+    const a = new Alert(); a.title = "PLM 工時";
+    a.message = "執行失敗：" + (e && e.message ? e.message : String(e));
+    a.addAction("確定"); await a.present();
+  }
+};
+</script></body></html>
