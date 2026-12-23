@@ -629,10 +629,7 @@ async function addTimesheet(cred) {
 
   // 1. 選擇日期
   const picked = await pickDate();
-  if (!picked) {
-    await showAlert("PLM 新增工時", "已取消，沒有建立任何工時表。");
-    return;
-  }
+  if (!picked) return;
   let dateStr = picked;
 
   let self, approver, workItems;
@@ -2144,7 +2141,8 @@ async function strokeAdd(cred) {
     "<tx_dining>" + (diningIdx === 0 ? "1" : "0") + "</tx_dining>" +
     (lunch ? "<tx_lunch_choice>" + xmlEscape(lunch) + "</tx_lunch_choice>" : "") +
     "</Item></AML>";
-  const { status, body, fault } = await applyItem(cred.username, cred.password, aml);
+  const { status, body } = await applyItem(cred.username, cred.password, aml);
+  const fault = faultOf(body);
   await showAlert("行程單", fault
     ? `新增失敗（${status}）：${fault}\n請勿重複執行，先查詢確認`
     : `已新增行程單\n📅 ${dateStr}（${week}）\n${self.keyedName}｜${name || "（無說明）"}`);
